@@ -12,6 +12,11 @@ from fastapi.testclient import TestClient
 from app import github
 from app.main import app
 
+WORKFLOW_RUNS_URL = (
+    "/repos/tiangolo/example/actions/workflows/test.yml/runs"
+    "?branch=release%2Fstable&event=push&per_page=5"
+)
+
 
 def test_github_app_installation_token(monkeypatch):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -42,7 +47,8 @@ def test_github_app_installation_token(monkeypatch):
         base_url="https://api.github.com", transport=httpx2.MockTransport(github_api)
     ) as client:
         assert (
-            github.installation_token(client, "fastapi/typer") == "installation-token"
+            github.installation_token(client=client, repository="fastapi/typer")
+            == "installation-token"
         )
     assert requests == [
         ("GET", "/repos/fastapi/typer/installation"),
@@ -83,7 +89,7 @@ def upstream(monkeypatch):
         else:
             assert request.url.host == "api.github.com"
             assert request.headers["authorization"] == "Bearer test-token"
-        return responses[request.url.path]
+        return responses[request.url.raw_path.decode()]
 
     monkeypatch.setenv("ARTIFACT_VIEWER_TOKEN", "test-token")
     monkeypatch.setattr(
@@ -94,7 +100,9 @@ def upstream(monkeypatch):
 
 def download_example():
     return github.download_artifact(
-        "tiangolo/example", 42, github.DownloadSettings().max_zip_bytes
+        repository="tiangolo/example",
+        artifact_id=42,
+        max_zip_bytes=github.DownloadSettings().max_zip_bytes,
     )
 
 
@@ -106,7 +114,7 @@ def download_example():
         ("size_in_bytes", 4, 413),
     ],
 )
-def test_artifact_metadata(upstream, monkeypatch, field, value, status):
+def test_artifact_metadata(*, upstream, monkeypatch, field, value, status):
     monkeypatch.setenv("MAX_ZIP_BYTES", "3")
     path = "/repos/tiangolo/example/actions/artifacts/42"
     upstream[path] = httpx2.Response(200, json={**upstream[path].json(), field: value})
@@ -123,14 +131,14 @@ def test_artifact_metadata(upstream, monkeypatch, field, value, status):
         ("artifacts/42/zip", httpx2.Response(302), 502),
     ],
 )
-def test_unavailable_artifact(upstream, path, response, status):
+def test_unavailable_artifact(*, upstream, path, response, status):
     upstream[f"/repos/tiangolo/example/actions/{path}"] = response
     with pytest.raises(HTTPException) as exc:
         download_example()
     assert exc.value.status_code == status
 
 
-def test_download_size_limit(upstream, monkeypatch):
+def test_download_size_limit(*, upstream, monkeypatch):
     monkeypatch.setenv("MAX_ZIP_BYTES", "3")
     assert download_example().getvalue() == b"zip"
     upstream["/file"] = httpx2.Response(200, content=b"too large")
@@ -140,7 +148,7 @@ def test_download_size_limit(upstream, monkeypatch):
 
 
 @pytest.mark.parametrize("visibility", ["private", "internal"])
-def test_only_public_repositories(upstream, visibility):
+def test_only_public_repositories(*, upstream, visibility):
     upstream.clear()
     upstream["/repos/tiangolo/example"] = httpx2.Response(
         200, json={"visibility": visibility}
@@ -180,9 +188,80 @@ def test_second_workflow_and_artifact(upstream):
         (httpx2.Response(200, text="workflows: {}"), 404),
     ],
 )
-def test_config_errors(upstream, config, expected):
+def test_config_errors(*, upstream, config, expected):
     upstream[
         "/tiangolo/example/refs/heads/release/stable/.github/artifact-viewer.yml"
     ] = config
     response = TestClient(app).get("/artifacts/tiangolo/example/42/")
     assert response.status_code == expected
+
+
+@pytest.mark.parametrize(
+    "path", ["/repos/tiangolo/example", "/repos/tiangolo/example/actions/artifacts/42"]
+)
+def test_missing_repository_or_artifact(*, upstream, path):
+    upstream[path] = httpx2.Response(404)
+    assert TestClient(app).get("/artifacts/tiangolo/example/42/").status_code == 404
+
+
+def workflow_run(run_id):
+    return {
+        "id": run_id,
+        "path": ".github/workflows/test.yml",
+        "head_repository": {"id": 1},
+        "repository": {"id": 1},
+    }
+
+
+def test_latest_published_push(upstream):
+    api = "/repos/tiangolo/example/actions"
+    upstream[WORKFLOW_RUNS_URL] = httpx2.Response(
+        200,
+        json={
+            "workflow_runs": [
+                workflow_run(16) | {"path": ".github/workflows/other.yml"},
+                workflow_run(15) | {"head_repository": {"id": 2}},
+                workflow_run(14),
+                workflow_run(13),
+                workflow_run(12) | {"conclusion": "failure"},
+            ]
+        },
+    )
+    artifact = {"name": "coverage-html", "id": 42, "expired": False}
+    for run_id, artifacts in [
+        (14, []),
+        (13, [{**artifact, "expired": True}]),
+        (12, [artifact]),
+    ]:
+        upstream[f"{api}/runs/{run_id}/artifacts?name=coverage-html"] = httpx2.Response(
+            200,
+            json={"artifacts": artifacts},
+        )
+    base = "/latest/Tiangolo/Example/test.yml/coverage-html/"
+    client = TestClient(app, follow_redirects=False)
+    for suffix in ["", "guide/", "files/a%20b%23c.html"]:
+        response = client.get(base + suffix)
+        assert response.status_code == 307
+        assert (
+            response.headers["location"] == "/artifacts/tiangolo/example/42/" + suffix
+        )
+    assert client.get(base + ".hidden").status_code == 404
+
+
+def test_latest_unpublished_or_missing(upstream):
+    client = TestClient(app, follow_redirects=False)
+    assert client.get("/latest/tiangolo/example/test.yml/secret/").status_code == 404
+    api = "/repos/tiangolo/example/actions"
+    upstream[WORKFLOW_RUNS_URL] = httpx2.Response(
+        200,
+        headers={"Link": '<https://api.github.com/older>; rel="next"'},
+        json={"workflow_runs": [workflow_run(i) for i in range(5)]},
+    )
+    for i in range(5):
+        upstream[f"{api}/runs/{i}/artifacts?name=coverage-html"] = httpx2.Response(
+            200, json={"artifacts": []}
+        )
+    assert (
+        client.get("/latest/tiangolo/example/test.yml/coverage-html/").status_code
+        == 404
+    )

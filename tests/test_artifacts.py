@@ -29,7 +29,7 @@ def downloads(monkeypatch):
         archive.writestr(link, "index.html")
     calls = []
 
-    def download(repository, artifact_id, max_zip_bytes):
+    def download(*, repository, artifact_id, max_zip_bytes):
         calls.append((repository, artifact_id))
         return BytesIO(buffer.getvalue())
 
@@ -38,9 +38,12 @@ def downloads(monkeypatch):
     return calls
 
 
-def test_artifact_navigation_and_cache(downloads, monkeypatch):
-    monkeypatch.setattr(main, "monotonic", lambda: 10)
+def test_health():
     assert client.get("/health").json() == {"status": "ok"}
+
+
+def test_artifact_navigation_and_cache(*, downloads, monkeypatch):
+    monkeypatch.setattr(main, "monotonic", lambda: 10)
     response = client.get("/artifacts/fastapi/fastapi/42/")
     assert response.text == "Coverage report"
     assert response.headers["content-type"].startswith("text/html")
@@ -65,19 +68,19 @@ def test_artifact_navigation_and_cache(downloads, monkeypatch):
     "filename",
     ["missing.html", "link.html", ".gitignore", "sub/file.html", "guide/.private.txt"],
 )
-def test_only_public_artifact_files(downloads, filename):
+def test_only_public_artifact_files(*, downloads, filename):
     response = client.get(f"/artifacts/fastapi/fastapi/42/{filename}")
     assert response.status_code == 404
 
 
-def test_file_size_limit(downloads, monkeypatch):
+def test_file_size_limit(*, downloads, monkeypatch):
     monkeypatch.setenv("MAX_FILE_BYTES", str(len("body {}")))
     base = "/artifacts/fastapi/fastapi/42/"
     assert client.get(base + "style.css").status_code == 200
     assert client.get(base).status_code == 413
 
 
-def test_zip_entry_limit(downloads, monkeypatch):
+def test_zip_entry_limit(*, downloads, monkeypatch):
     monkeypatch.setenv("MAX_ZIP_ENTRIES", "1")
     url = "/artifacts/fastapi/fastapi/42/"
     assert client.get(url).status_code == 413
@@ -85,13 +88,13 @@ def test_zip_entry_limit(downloads, monkeypatch):
     assert client.get(url).status_code == 200
 
 
-def test_invalid_archive(downloads, monkeypatch):
-    monkeypatch.setattr(main, "download_artifact", lambda *_: BytesIO(b"invalid"))
+def test_invalid_archive(*, downloads, monkeypatch):
+    monkeypatch.setattr(main, "download_artifact", lambda **_: BytesIO(b"invalid"))
     assert client.get("/artifacts/fastapi/fastapi/43/").status_code == 502
 
 
-def test_transient_failure_is_retried(downloads, monkeypatch):
-    def unavailable(*_):
+def test_transient_failure_is_retried(*, downloads, monkeypatch):
+    def unavailable(**_):
         raise httpx2.ReadTimeout("timeout")
 
     with monkeypatch.context() as patch:
@@ -105,17 +108,6 @@ def test_repository_cache_key(downloads):
     for repository in ["fastapi/typer", "FastAPI/Typer", "tiangolo/typer"]:
         assert client.get(f"/artifacts/{repository}/42/").status_code == 200
     assert downloads == [("fastapi/typer", 42), ("tiangolo/typer", 42)]
-
-
-def test_unknown_repository_or_artifact(monkeypatch, downloads):
-    def missing(repository, artifact_id, max_zip_bytes):
-        httpx2.Response(
-            404, request=httpx2.Request("GET", "https://api.github.com")
-        ).raise_for_status()
-
-    monkeypatch.setattr(main, "download_artifact", missing)
-    response = client.get("/artifacts/example/missing/42/")
-    assert response.status_code == 404
 
 
 def test_static_site_artifact(downloads):

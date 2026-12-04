@@ -3,6 +3,23 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/create-draft-release.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-python@v7.1.0'
+        - 'astral-sh/setup-uv@v10.3.2'
+    '.github/workflows/deploy-development.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-python@v7.1.0'
+        - 'astral-sh/setup-uv@v10.3.2'
+    '.github/workflows/deploy-production.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-python@v7.1.0'
+        - 'astral-sh/setup-uv@v10.3.2'
+    '.github/workflows/prepare-release.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-python@v7.1.0'
+        - 'astral-sh/setup-uv@v10.3.2'
+        - 'tiangolo/pr-submit@0.0.1'
     '.github/workflows/test.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-python@v7.1.0'
@@ -31,6 +48,11 @@ dependencies:
         commit: 'sha1-9b3254085494b55a0f7c4c2b3d2d52cc712ce370'
         owner_id: 9919
         repo_id: 259445878
+    'tiangolo/pr-submit@0.0.1':
+        ref: '0.0.1'
+        commit: 'sha1-d802fdf59bde80bc3eb8bd3259f4cbeec63de4aa'
+        owner_id: 1326112
+        repo_id: 1328084088
     'zizmorcore/zizmor-action@v0.8.1':
         ref: 'v0.8.1'
         commit: 'sha1-45d7276c9ca790aabd705e31ca99c6185c3e76dd'

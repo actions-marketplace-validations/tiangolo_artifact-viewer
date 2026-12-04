@@ -1,0 +1,18 @@
+name: Artifact Viewer coverage status
+description: Link a GitHub commit status to the coverage report from a completed workflow run.
+inputs:
+  viewer_url:
+    description: Base URL of the artifact viewer.
+    default: https://artifact-viewer.fastapicloud.dev
+  workflow:
+    description: Path of the test workflow.
+    default: .github/workflows/test.yml
+  coverage_job:
+    description: Name of the job that uploads coverage and enforces the threshold.
+    default: coverage-combine
+  token:
+    description: GitHub token for reading the workflow run and posting the commit status.
+    default: ${{ github.token }}
+runs:
+  using: docker
+  image: Dockerfile

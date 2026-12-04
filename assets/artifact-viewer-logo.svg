@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">Artifact Viewer</title>
+  <rect width="512" height="512" fill="#19324d"/>
+  <path d="M92 256c40-65 99-102 164-102s124 37 164 102c-40 65-99 102-164 102S132 321 92 256Z"
+        fill="none" stroke="#fff" stroke-width="32" stroke-linejoin="round"/>
+  <g fill="#ffbe0b" stroke="#19324d" stroke-width="9" stroke-linejoin="round">
+    <path d="m256 186 60 35-60 35-60-35Z"/>
+    <path d="m196 221 60 35v70l-60-35Z"/>
+    <path d="m316 221-60 35v70l60-35Z"/>
+  </g>
+</svg>

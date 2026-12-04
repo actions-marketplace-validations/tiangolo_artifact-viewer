@@ -12,7 +12,7 @@ permissions: {}
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -38,3 +38,5 @@ jobs:
         run: uv run ty check
       - name: Test
         run: uv run pytest
+      - name: Build Docker Action
+        run: docker build .

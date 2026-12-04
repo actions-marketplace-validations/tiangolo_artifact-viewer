@@ -8,10 +8,10 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 from zlib import error as ZlibError
 
 import httpx2
-from fastapi import FastAPI, HTTPException, Path, Response
-from fastapi.responses import RedirectResponse
+from fastapi import Depends, FastAPI, HTTPException, Path, Response
+from fastapi.responses import JSONResponse, RedirectResponse
 
-from app.github import DownloadSettings, download_artifact
+from app.github import DownloadSettings, download_artifact, latest_artifact_id
 
 app = FastAPI(title="Artifact Viewer", openapi_url=None)
 
@@ -36,7 +36,7 @@ _cached_artifact: tuple[tuple[str, int], float, ZipFile] | None = None
 
 
 def get_artifact(
-    repository: str, artifact_id: int, settings: DownloadSettings
+    *, repository: str, artifact_id: int, settings: DownloadSettings
 ) -> ZipFile:
     global _cached_artifact
     key = (repository, artifact_id)
@@ -45,7 +45,11 @@ def get_artifact(
             cached_key, expires, archive = _cached_artifact
             if cached_key == key and monotonic() < expires:
                 return archive
-        data = download_artifact(repository, artifact_id, settings.max_zip_bytes)
+        data = download_artifact(
+            repository=repository,
+            artifact_id=artifact_id,
+            max_zip_bytes=settings.max_zip_bytes,
+        )
         # Bound the number of central directory records before ZipFile builds its index.
         entries = data.getvalue().count(ZIP_CENTRAL_DIRECTORY_SIGNATURE)
         if entries > settings.max_zip_entries:
@@ -55,18 +59,29 @@ def get_artifact(
         return archive
 
 
+def repository_name(
+    *,
+    owner: Annotated[str, Path(pattern=r"^[A-Za-z0-9_-]+$")],
+    repo: Annotated[str, Path(pattern=r"^\.*[A-Za-z0-9_-][A-Za-z0-9._-]*$")],
+) -> str:
+    return f"{owner}/{repo}".lower()
+
+
+@app.exception_handler(httpx2.HTTPError)
+async def github_error(request, exc: httpx2.HTTPError):
+    if isinstance(exc, httpx2.HTTPStatusError) and exc.response.status_code == 404:
+        return JSONResponse({"detail": "Artifact not found"}, status_code=404)
+    return JSONResponse(
+        {"detail": "Could not fetch artifact from GitHub"}, status_code=502
+    )
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
 
-@app.get("/artifacts/{owner}/{repo}/{artifact_id}/{filename:path}")
-def artifact_file(
-    owner: Annotated[str, Path(pattern=r"^[A-Za-z0-9_-]+$")],
-    repo: Annotated[str, Path(pattern=r"^\.*[A-Za-z0-9_-][A-Za-z0-9._-]*$")],
-    artifact_id: Annotated[int, Path(gt=0, le=2**63 - 1)],
-    filename: str,
-) -> Response:
+def member_name(filename: str) -> str:
     if not filename or filename.endswith("/"):
         filename += "index.html"
     if (
@@ -75,10 +90,41 @@ def artifact_file(
         or any(not part or part.startswith(".") for part in filename.split("/"))
     ):
         raise HTTPException(404, "File not found")
+    return filename
 
+
+@app.get(
+    "/latest/{owner}/{repo}/{workflow}/{name}/{filename:path}",
+    dependencies=[Depends(member_name)],
+)
+def latest(
+    *,
+    repository: Annotated[str, Depends(repository_name)],
+    workflow: str,
+    name: str,
+    filename: str,
+) -> RedirectResponse:
+    artifact_id = latest_artifact_id(
+        repository=repository, workflow=workflow, name=name
+    )
+    return RedirectResponse(
+        f"/artifacts/{repository}/{artifact_id}/{quote(filename)}",
+        headers={"Cache-Control": "public, max-age=60"},
+    )
+
+
+@app.get("/artifacts/{owner}/{repo}/{artifact_id}/{filename:path}")
+def artifact_file(
+    *,
+    repository: Annotated[str, Depends(repository_name)],
+    artifact_id: Annotated[int, Path(gt=0, le=2**63 - 1)],
+    filename: Annotated[str, Depends(member_name)],
+) -> Response:
     settings = DownloadSettings()
     try:
-        archive = get_artifact(f"{owner}/{repo}".lower(), artifact_id, settings)
+        archive = get_artifact(
+            repository=repository, artifact_id=artifact_id, settings=settings
+        )
         try:
             member = archive.getinfo(filename)
         except KeyError:
@@ -95,10 +141,6 @@ def artifact_file(
             raise HTTPException(413, "Artifact file is too large")
         with archive.open(member) as source:
             content = source.read(member.file_size)
-    except httpx2.HTTPError as exc:
-        if isinstance(exc, httpx2.HTTPStatusError) and exc.response.status_code == 404:
-            raise HTTPException(404, "Artifact not found") from None
-        raise HTTPException(502, "Could not fetch artifact from GitHub") from None
     except BadZipFile, ZlibError, RuntimeError, EOFError:
         raise HTTPException(502, "Invalid artifact archive") from None
     media_type, encoding = guess_file_type(filename)

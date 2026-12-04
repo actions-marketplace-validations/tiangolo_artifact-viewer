@@ -32,3 +32,19 @@ updates:
       python-packages:
         patterns:
           - "*"
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ⬆
+    labels:
+      - internal
+      - dependencies
+      - docker
+    groups:
+      docker-images:
+        patterns:
+          - "*"

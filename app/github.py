@@ -12,6 +12,7 @@ from pydantic_settings import BaseSettings
 
 PUBLICATION_FILE = ".github/artifact-viewer.yml"
 MAX_PUBLICATION_FILE_BYTES = 64 * 1024
+LATEST_RUN_LIMIT = 5
 
 
 class Publications(BaseModel):
@@ -30,7 +31,7 @@ class GitHubAppSettings(BaseSettings):
 
 
 def download_file(
-    client: httpx2.Client, url: str, max_bytes: int, too_large: HTTPException
+    *, client: httpx2.Client, url: str, max_bytes: int, too_large: HTTPException
 ) -> BytesIO:
     with client.stream("GET", url) as response:
         response.raise_for_status()
@@ -44,16 +45,16 @@ def download_file(
 
 
 def read_publications(
-    client: httpx2.Client, repository: str, default_branch: str
+    *, client: httpx2.Client, repository: str, default_branch: str
 ) -> Publications:
     # Read the public default branch, independently of the workflow run or PR.
     branch = quote(default_branch)
     url = f"https://raw.githubusercontent.com/{repository}/refs/heads/{branch}/{PUBLICATION_FILE}"
     content = download_file(
-        client,
-        url,
-        MAX_PUBLICATION_FILE_BYTES,
-        HTTPException(
+        client=client,
+        url=url,
+        max_bytes=MAX_PUBLICATION_FILE_BYTES,
+        too_large=HTTPException(
             422, f"{PUBLICATION_FILE} exceeds {MAX_PUBLICATION_FILE_BYTES // 1024} KiB"
         ),
     )
@@ -63,7 +64,7 @@ def read_publications(
         raise HTTPException(422, f"Invalid {PUBLICATION_FILE}") from None
 
 
-def installation_token(client: httpx2.Client, repository: str) -> str:
+def installation_token(*, client: httpx2.Client, repository: str) -> str:
     settings = GitHubAppSettings()
     now = datetime.now(UTC)
     app_jwt = jwt.encode(
@@ -89,22 +90,78 @@ def installation_token(client: httpx2.Client, repository: str) -> str:
     return response.raise_for_status().json()["token"]
 
 
-def download_artifact(repository: str, artifact_id: int, max_zip_bytes: int) -> BytesIO:
-    with httpx2.Client(
+def github_client() -> httpx2.Client:
+    return httpx2.Client(
         base_url="https://api.github.com",
         headers={"X-GitHub-Api-Version": "2026-03-10"},
         timeout=30,
-    ) as client:
-        token = os.environ.get("ARTIFACT_VIEWER_TOKEN") or installation_token(
-            client, repository
-        )
-        headers = {"Authorization": f"Bearer {token}"}
-        repo_path = f"/repos/{repository}"
-        repo = client.get(repo_path, headers=headers).raise_for_status().json()
-        if repo["visibility"] != "public":
-            raise HTTPException(404, "Artifact not found")
+    )
 
-        publications = read_publications(client, repository, repo["default_branch"])
+
+def repository_headers(*, client: httpx2.Client, repository: str) -> dict[str, str]:
+    token = os.environ.get("ARTIFACT_VIEWER_TOKEN") or installation_token(
+        client=client, repository=repository
+    )
+    return {"Authorization": f"Bearer {token}"}
+
+
+def public_default_branch(
+    *, client: httpx2.Client, repository: str, headers: dict[str, str]
+) -> str:
+    repo = client.get(f"/repos/{repository}", headers=headers).raise_for_status().json()
+    if repo["visibility"] != "public":
+        raise HTTPException(404, "Artifact not found")
+    return repo["default_branch"]
+
+
+def latest_artifact_id(*, repository: str, workflow: str, name: str) -> int:
+    path = f".github/workflows/{workflow}"
+    with github_client() as client:
+        headers = repository_headers(client=client, repository=repository)
+        branch = public_default_branch(
+            client=client, repository=repository, headers=headers
+        )
+        publications = read_publications(
+            client=client, repository=repository, default_branch=branch
+        )
+        if name not in publications.workflows.get(path, []):
+            raise HTTPException(404, "Artifact not published")
+
+        api = f"/repos/{repository}/actions"
+        runs = client.get(
+            f"{api}/workflows/{quote(workflow, safe='')}/runs",
+            headers=headers,
+            params={"branch": branch, "event": "push", "per_page": LATEST_RUN_LIMIT},
+        ).raise_for_status()
+        for run in runs.json()["workflow_runs"]:
+            if (
+                run["path"] != path
+                or run["head_repository"]["id"] != run["repository"]["id"]
+            ):
+                continue
+            artifacts = client.get(
+                f"{api}/runs/{run['id']}/artifacts",
+                headers=headers,
+                params={"name": name},
+            ).raise_for_status()
+            for artifact in artifacts.json()["artifacts"]:
+                if artifact["name"] == name and not artifact["expired"]:
+                    return artifact["id"]
+        raise HTTPException(404, "No published artifact in recent default-branch runs")
+
+
+def download_artifact(
+    *, repository: str, artifact_id: int, max_zip_bytes: int
+) -> BytesIO:
+    with github_client() as client:
+        headers = repository_headers(client=client, repository=repository)
+        branch = public_default_branch(
+            client=client, repository=repository, headers=headers
+        )
+        publications = read_publications(
+            client=client, repository=repository, default_branch=branch
+        )
+        repo_path = f"/repos/{repository}"
         path = f"{repo_path}/actions/artifacts/{artifact_id}"
         artifact = client.get(path, headers=headers).raise_for_status().json()
         run_id = artifact["workflow_run"]["id"]
@@ -125,4 +182,6 @@ def download_artifact(repository: str, artifact_id: int, max_zip_bytes: int) -> 
         if redirect.status_code != 302 or not location.startswith("https://"):
             raise HTTPException(502, "GitHub did not return a download URL")
         # GitHub's signed download URL needs no Authorization header.
-        return download_file(client, location, max_zip_bytes, too_large)
+        return download_file(
+            client=client, url=location, max_bytes=max_zip_bytes, too_large=too_large
+        )
