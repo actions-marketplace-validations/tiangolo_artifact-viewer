@@ -1,0 +1,107 @@
+from mimetypes import guess_file_type
+from stat import S_ISLNK
+from threading import Lock
+from time import monotonic
+from typing import Annotated
+from urllib.parse import quote
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
+from zlib import error as ZlibError
+
+import httpx2
+from fastapi import FastAPI, HTTPException, Path, Response
+from fastapi.responses import RedirectResponse
+
+from app.github import DownloadSettings, download_artifact
+
+app = FastAPI(title="Artifact Viewer", openapi_url=None)
+
+ZIP_CENTRAL_DIRECTORY_SIGNATURE = b"PK\x01\x02"
+ARTIFACT_HEADERS = {
+    "Cache-Control": "public, max-age=300, s-maxage=3600",
+    "Content-Security-Policy": (
+        "sandbox allow-scripts allow-same-origin; default-src 'none'; "
+        "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+        "worker-src 'none'; base-uri 'none'; "
+        "form-action 'none'; frame-ancestors 'none'"
+    ),
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+}
+
+# Keep the most recently viewed ZIP for ten minutes. A page and its assets
+# share one download, even when they arrive concurrently on a cold instance.
+_lock = Lock()
+_cached_artifact: tuple[tuple[str, int], float, ZipFile] | None = None
+
+
+def get_artifact(
+    repository: str, artifact_id: int, settings: DownloadSettings
+) -> ZipFile:
+    global _cached_artifact
+    key = (repository, artifact_id)
+    with _lock:
+        if _cached_artifact is not None:
+            cached_key, expires, archive = _cached_artifact
+            if cached_key == key and monotonic() < expires:
+                return archive
+        data = download_artifact(repository, artifact_id, settings.max_zip_bytes)
+        # Bound the number of central directory records before ZipFile builds its index.
+        entries = data.getvalue().count(ZIP_CENTRAL_DIRECTORY_SIGNATURE)
+        if entries > settings.max_zip_entries:
+            raise HTTPException(413, "Artifact has too many files")
+        archive = ZipFile(data)
+        _cached_artifact = (key, monotonic() + 600, archive)
+        return archive
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/artifacts/{owner}/{repo}/{artifact_id}/{filename:path}")
+def artifact_file(
+    owner: Annotated[str, Path(pattern=r"^[A-Za-z0-9_-]+$")],
+    repo: Annotated[str, Path(pattern=r"^\.*[A-Za-z0-9_-][A-Za-z0-9._-]*$")],
+    artifact_id: Annotated[int, Path(gt=0, le=2**63 - 1)],
+    filename: str,
+) -> Response:
+    if not filename or filename.endswith("/"):
+        filename += "index.html"
+    if (
+        "\\" in filename
+        or not filename.isprintable()
+        or any(not part or part.startswith(".") for part in filename.split("/"))
+    ):
+        raise HTTPException(404, "File not found")
+
+    settings = DownloadSettings()
+    try:
+        archive = get_artifact(f"{owner}/{repo}".lower(), artifact_id, settings)
+        try:
+            member = archive.getinfo(filename)
+        except KeyError:
+            if f"{filename}/index.html" in archive.namelist():
+                directory = quote(filename.rsplit("/", 1)[-1], safe="")
+                return RedirectResponse(f"./{directory}/")
+            raise HTTPException(404, "File not found") from None
+        if S_ISLNK(member.external_attr >> 16) or member.compress_type not in (
+            ZIP_STORED,
+            ZIP_DEFLATED,
+        ):
+            raise HTTPException(404, "Unsupported artifact file")
+        if member.file_size > settings.max_file_bytes:
+            raise HTTPException(413, "Artifact file is too large")
+        with archive.open(member) as source:
+            content = source.read(member.file_size)
+    except httpx2.HTTPError as exc:
+        if isinstance(exc, httpx2.HTTPStatusError) and exc.response.status_code == 404:
+            raise HTTPException(404, "Artifact not found") from None
+        raise HTTPException(502, "Could not fetch artifact from GitHub") from None
+    except BadZipFile, ZlibError, RuntimeError, EOFError:
+        raise HTTPException(502, "Invalid artifact archive") from None
+    media_type, encoding = guess_file_type(filename)
+    if media_type is None or encoding:
+        media_type = "application/octet-stream"
+    return Response(content, media_type=media_type, headers=ARTIFACT_HEADERS)
