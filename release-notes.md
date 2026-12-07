@@ -2,6 +2,10 @@
 
 ## Latest Changes
 
+### Features
+
+* ⚡ Cache recent artifact lookups and downloads. PR [#6](https://github.com/tiangolo/artifact-viewer/pull/6) by [@tiangolo](https://github.com/tiangolo).
+
 ### Internal
 
 * 💄 Add Marketplace branding to the action. PR [#5](https://github.com/tiangolo/artifact-viewer/pull/5) by [@tiangolo](https://github.com/tiangolo).
